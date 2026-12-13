@@ -28,10 +28,7 @@ private val SEASON_MARK_WITH_DI = Regex("[（(【\\[]?\\s*第\\s*([0-9一二三�
 private val SEASON_MARK_BRACKETED = Regex("[（(【\\[]\\s*([0-9一二三四五六七八九十百零两]+)\\s*[季部]\\s*[）)】\\]]")
 private val SEASON_MARK_SHORT = Regex("(?<![0-9一二三四五六七八九十百零两])([0-9]+|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九]百(?:零[一二三四五六七八九]|[一二三四五六七八九]?十[一二三四五六七八九]?)?)\\s*季(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
 private val SEASON_MARK_BRACKETED_NUM = Regex("[（(【\\[]\\s*([1-9][0-9]?)\\s*[）)】\\]](?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
-// private val SEASON_MARK_TRAILING_NUM = Regex("(?<=[\\p{sc=Han}）)】\\]])\\s*([1-9][0-9]?)(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
-//\p{IsHan}替换为\p{sc=Han}也可解决启动即闪退的问题
 // 使用显式 Unicode 汉字区间而非 \p{IsHan}：Android ICU 正则引擎不支持 Java 风格的 \p{IsHan}，会在启动初始化时抛 U_ILLEGAL_ARGUMENT_ERROR 闪退。
-//紧急修复安装后在电视端启动即闪退的问题：将季号正则中 Android ICU 不支持的 \p{IsHan} 替换为全平台兼容的显式汉字区间 \u4E00-\u9FFF\u3400-\u4DBF
 private val SEASON_MARK_TRAILING_NUM = Regex("(?<=[\\u4E00-\\u9FFF\\u3400-\\u4DBF）)】\\]])\\s*([1-9][0-9]?)(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
 private val NON_SEASON_NUM_PREFIX = Regex("(?:重回|回到|重返|梦回|重生|穿越|零下|倒计时|年代|年|岁|号|楼|层|章|集|话|卷|回|分|秒|天|日|月|米|万|亿|折|倍|元|块|斤|度|点|名|强|强榜|第)\\s*$")
 private const val BARE_SEASON_MAX = 50
@@ -1890,33 +1887,35 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * A model that arrives from the older endpoint has all of it at the top level instead, so
      * every field is read from both places.
      */
+    private fun renditionHeight(key: String, item: JSONObject, meta: JSONObject? = item.optJSONObject("video_meta")): Int {
+        val definition=item.str("definition").ifEmpty { meta?.str("definition").orEmpty() }
+        val labelHeight=qualityNumber(definition.ifEmpty {
+            item.str("quality_desc").ifEmpty { item.str("height").ifEmpty {
+                item.str("vheight").ifEmpty { meta?.str("vheight").orEmpty() }.ifEmpty { item.str("quality").ifEmpty { key } } } } })
+        // 虚标高清片源（#206）：部分资源 definition 标称 1080p，但实际编码短边只有 540/720。
+        // 当接口返回了明确编码宽高时，以编码短边封顶，避免虚标高清压过真高清或误导降清判断。
+        val codedWidth=item.optInt("vwidth").takeIf { it>0 }
+            ?: meta?.optInt("vwidth")?.takeIf { it>0 }
+            ?: item.optInt("width").takeIf { it>0 }
+            ?: meta?.optInt("width")?.takeIf { it>0 }
+        val codedHeight=item.optInt("vheight").takeIf { it>0 }
+            ?: meta?.optInt("vheight")?.takeIf { it>0 }
+            ?: item.optInt("height").takeIf { it>0 }
+            ?: meta?.optInt("height")?.takeIf { it>0 }
+        val shortEdge=if(codedWidth!=null && codedHeight!=null) minOf(codedWidth,codedHeight) else null
+        return when {
+            shortEdge!=null && labelHeight>0 -> minOf(labelHeight,shortEdge)
+            shortEdge!=null -> shortEdge
+            else -> labelHeight
+        }
+    }
     private fun pickStream(info: JSONObject, maxQuality: Int): StreamInfo {
         val seed=info.str("key_seed")
         val rows=playableRenditions(info).mapNotNull { (key,item) ->
             val meta=item.optJSONObject("video_meta")
             val url=item.str("main_url").ifEmpty { item.str("backup_url") }
             if(url.isEmpty()) return@mapNotNull null
-            val definition=item.str("definition").ifEmpty { meta?.str("definition").orEmpty() }
-            val labelHeight=qualityNumber(definition.ifEmpty {
-                item.str("quality_desc").ifEmpty { item.str("height").ifEmpty {
-                    item.str("vheight").ifEmpty { meta?.str("vheight").orEmpty() }.ifEmpty { key } } } })
-            // 虚标高清片源（#206）：部分资源 definition 标称 1080p，但实际编码短边只有 540/720。
-            // 当接口返回了明确编码宽高时，以编码短边封顶，避免虚标高清压过真高清或误导降清判断。
-            val codedWidth=item.optInt("vwidth").takeIf { it>0 }
-                ?: meta?.optInt("vwidth")?.takeIf { it>0 }
-                ?: item.optInt("width").takeIf { it>0 }
-                ?: meta?.optInt("width")?.takeIf { it>0 }
-            val codedHeight=item.optInt("vheight").takeIf { it>0 }
-                ?: meta?.optInt("vheight")?.takeIf { it>0 }
-                ?: item.optInt("height").takeIf { it>0 }
-                ?: meta?.optInt("height")?.takeIf { it>0 }
-            val shortEdge=if(codedWidth!=null && codedHeight!=null) minOf(codedWidth,codedHeight) else null
-            val height=when {
-                shortEdge!=null && labelHeight>0 -> minOf(labelHeight,shortEdge)
-                shortEdge!=null -> shortEdge
-                else -> labelHeight
-            }
-            Rendition(url,height,item)
+            Rendition(url,renditionHeight(key,item,meta),item)
         }.sortedByDescending { it.height }
         val selected=rows.firstOrNull { it.height<=maxQuality } ?: rows.lastOrNull()
             ?: throw IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
@@ -2037,7 +2036,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         // Android's extractor finds an audio track and no video track. Only ByteVC1 (HEVC) plays.
         val rows=videoList.keys().asSequence().mapNotNull { k -> videoList.optJSONObject(k)?.let { k to it } }.filter {
             it.second.str("main_url").isNotEmpty() && it.second.str("codec_type").lowercase() !in setOf("bytevc2","bvc2")
-        }.map { (k,o) -> Triple(qualityNumber(o.str("definition").ifEmpty { o.str("quality_desc").ifEmpty { o.str("height").ifEmpty { o.str("vheight").ifEmpty { o.str("quality").ifEmpty { k } } } } }),k,o) }.sortedByDescending { it.first }.toList()
+        }.map { (k,o) -> Triple(renditionHeight(k,o),k,o) }.sortedByDescending { it.first }.toList()
         val selected=rows.firstOrNull { it.first<=maxQuality } ?: rows.lastOrNull() ?: throw IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
         val item=selected.third; var url=cleanUrl(item.str("main_url")); val seed=info.str("key_seed")
         if(seed.isNotEmpty()) url=MediaCrypto.decryptUrl(url,decode64(seed))

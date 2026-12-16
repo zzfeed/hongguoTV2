@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp
-
 import android.app.Activity
 import android.app.AlertDialog
 import android.os.Build

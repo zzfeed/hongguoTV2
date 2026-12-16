@@ -2142,9 +2142,13 @@ class ContentRepositoryTest {
         tags: String = """[{"name":"玄幻"},{"name":"修仙"}]""",
         aiUsageType: Int = 0,
         videoCategoryType: String = "",
+        albumId: String = "",
     ): String {
         val vctField = if (videoCategoryType.isNotEmpty()) ""","video_category_type":"$videoCategoryType"""" else ""
-        return """{"book_id":"$id","video_data":[{"series_id":"$id","title":"$title","episode_cnt":$episodes,"cover":"https://example.com/$id.jpg","category_schema":${JSONObject.quote(tags)},"video_detail":{"series_id_str":"$id","series_title":"$title","series_intro":"简介$id","episode_cnt":$episodes,"episode_right_text":"全${episodes}集","series_cover":"https://example.com/$id.jpg","ai_usage_type":$aiUsageType$vctField}}]}"""
+        val groupField = if (albumId.isNotEmpty()) {
+            ""","cell_long_press_action":{"new_long_press_action_card_playlet":[{"selection_id":30,"selection_dislike_report_extra":{"album_id":"$albumId"}}]}"""
+        } else ""
+        return """{"book_id":"$id"$groupField,"video_data":[{"series_id":"$id","title":"$title","episode_cnt":$episodes,"cover":"https://example.com/$id.jpg","category_schema":${JSONObject.quote(tags)},"video_detail":{"series_id_str":"$id","series_title":"$title","series_intro":"简介$id","episode_cnt":$episodes,"episode_right_text":"全${episodes}集","series_cover":"https://example.com/$id.jpg","ai_usage_type":$aiUsageType$vctField}}]}"""
     }
 
     private fun appSearchPageJson(
@@ -2489,6 +2493,42 @@ class ContentRepositoryTest {
         assertEquals(listOf("1", "2", "3", "4", "5"), seasons.map { it.series.id })
     }
 
+    @Test fun seasonsAndSearchMergeRenamedSeasonsViaServerGroupId() {
+        val groupId = "7635567065931205657"
+        val repo = repository(
+            appSearch = {
+                appSearchPageJson(
+                    false, 8, "sid_group", "8",
+                    appSearchRow("11", "大明第一公李景隆的别样人生11", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("1", "大明，李景隆的别样人生", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("9", "大明第一公，李景隆的别样人生第九季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("7", "大明，李景隆的别样人生第七季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("8", "大明第一公，李景隆的别样人生第八季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("10", "大明第一公，李景隆的别样人生第十季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("91", "大明第一公改之李慕淮的别样人生", aiUsageType = 1),
+                    appSearchRow("92", "大明，朱允熥的别样人生第一季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = "9999999999"),
+                )
+            }
+        ) { request ->
+            when (request.url.encodedPath) {
+                "/detail" ->
+                    """<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":{"series_id":"8","series_name":"大明第一公，李景隆的别样人生第八季","season_info":{"series_group_id":"$groupId"},"vid_list":["101","102"]}}}};</script>"""
+                "/api/search/suggestion/" -> suggestionPage()
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        // 详情页打开第 8 季后缓存 series_group_id，同系列剧应把改名前的第 1、7 季与改名后的第 8–11 季全部归并并按季号升序排列
+        val detail = repo.detail("8")
+        val seasons = repo.seasons(detail.series)
+        assertEquals(listOf(1, 7, 8, 9, 10, 11), seasons.map { it.season })
+        assertEquals(listOf("1", "7", "8", "9", "10", "11"), seasons.map { it.series.id })
+
+        // 搜索新版剧名时，同系列旧名季数也一并拉入命中区并按 1..11 升序排齐，无关剧不误并
+        val search = repo.search("大明第一公，李景隆的别样人生", 1, ContentType.COMIC)
+        assertEquals(6, search.matchedCount)
+        assertEquals(listOf("1", "7", "8", "9", "10", "11"), search.items.take(6).map { it.id })
+    }
+
     @Test fun pickStreamCapsFakeHdDefinitionByCodedShortEdge() {
         val fake1080 = JSONObject()
             .put("main_url", "https://cdn.example/fake1080.mp4")
@@ -2506,5 +2546,53 @@ class ContentRepositoryTest {
         val capped = repoOnlyFake.stream("457", "123", 1080)
         assertEquals("https://cdn.example/fake1080.mp4", capped.url)
         assertEquals("540P", capped.quality)
+    }
+
+    @Test fun detailRetriesOnAcrawlerChallengeAndSucceeds() {
+        var detailCalls = 0
+        val challengeHtml = "<html><body><script>window.byted_acrawler.init({aid:99999999});var __ac_nonce='a',__ac_signature='b';</script></body></html>"
+        val repo = repository { request ->
+            when (request.url.encodedPath) {
+                "/detail" -> {
+                    detailCalls++
+                    if (detailCalls == 1) challengeHtml
+                    else """<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":{"series_id":"7503745441910017049","series_name":"测试剧","vid_list":["1001","1002"]}}}};</script>"""
+                }
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        val detail = repo.detail("7503745441910017049")
+        assertEquals(2, detailCalls)
+        assertEquals("测试剧", detail.series.title)
+        assertEquals(listOf("1001", "1002"), detail.episodes)
+    }
+
+    @Test fun detailFallsBackToDirectoryApiWhenWebPagePersistsAcrawlerChallenge() {
+        var detailCalls = 0
+        var dirCalls = 0
+        val challengeHtml = "<html><body><script>window.byted_acrawler.init({aid:99999999});var __ac_nonce='a',__ac_signature='b';</script></body></html>"
+        val repo = repository { request ->
+            when (request.url.encodedPath) {
+                "/detail" -> {
+                    detailCalls++
+                    challengeHtml
+                }
+                "/reading/bookapi/directory/all_items/v/" -> {
+                    dirCalls++
+                    assertEquals("7503745441910017049", request.url.queryParameter("book_id"))
+                    """{"code":0,"message":"SUCCESS","data":{"book_info":{"book_name":"回落剧名","abstract":"回落简介","thumb_url":"https://img.example/cover.jpg","serial_count":"2","tags":"都市,爱情"},"item_data_list":[{"item_id":"2001","title":"第1集"},{"item_id":"2002","title":"第2集"}]}}"""
+                }
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        val detail = repo.detail("7503745441910017049")
+        assertEquals(4, detailCalls)
+        assertEquals(1, dirCalls)
+        assertEquals("回落剧名", detail.series.title)
+        assertEquals("回落简介", detail.series.description)
+        assertEquals("https://img.example/cover.jpg", detail.series.cover)
+        assertEquals("全 2 集", detail.series.badge)
+        assertEquals("都市 · 爱情", detail.series.tags)
+        assertEquals(listOf("2001", "2002"), detail.episodes)
     }
 }

@@ -4,6 +4,7 @@ package com.hongguotv.nativeapp
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -208,6 +209,9 @@ class MainActivity: Activity() {
         override fun onAvailable(network: Network) { changed() }
         override fun onLost(network: Network) { changed() }
         override fun onCapabilitiesChanged(network: Network,capabilities: NetworkCapabilities) { changed() }
+        // onBlockedStatusChanged 是 API 24 才加进 NetworkCallback 的；21/22 上框架不会调它，
+        // 这里显式标出所需版本，免得 lint 把覆写当成无门禁的 NewApi 调用。
+        @androidx.annotation.RequiresApi(Build.VERSION_CODES.N)
         override fun onBlockedStatusChanged(network: Network,blocked: Boolean) { changed() }
     }
     private val retryRunnable=Runnable {
@@ -424,8 +428,12 @@ class MainActivity: Activity() {
         // 协议档案：先用本地缓存换上生效的那份，再去后台拉远端那份。
         // 拉不到就用内置默认 —— 跟改造前的行为完全一样。
         profileUpdater=PlaybackProfileUpdater(this); profileUpdater.loadCached(); profileUpdater.refresh()
-        connectivity=getSystemService(ConnectivityManager::class.java)
-        runCatching { connectivity.registerDefaultNetworkCallback(networkCallback); networkRegistered=true }
+        // getSystemService(Class) 是 API 23 才有的重载，registerDefaultNetworkCallback 是 API 24 才有的
+        // 接口；minSdk 是 21，无门禁地调这两个会被 lint 判成 NewApi（Call requires API level 23/24）。
+        // 字符串重载一直存在，两处都按版本分流：21/22 上不注册回调（onDestroy 里由 networkRegistered
+        // 把关，低版本不会去反注册），联网状态改由下面 networkAvailable() 的旧路径判断。
+        connectivity=getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.N) runCatching { connectivity.registerDefaultNetworkCallback(networkCallback); networkRegistered=true }
         favoriteMonitor=FavoriteMonitor(library,repository) { refreshFavoriteLabels() }
         mediaSession=TvMediaSession(this,{ if(foreground && screen=="player") requestPlayback(true) },{ if(foreground && screen=="player") requestPlayback(false) },{ position -> if(foreground && screen=="player") seekTo(position) },{ direction -> skipEpisode(direction) },{ if(foreground && screen=="player") returnToDetail() })
         // 弹幕是锦上添花：拉不到就拉不到，绝不能打断播放，也不该在屏幕上留一条错误。
@@ -1877,7 +1885,16 @@ class MainActivity: Activity() {
             }
         }
     }
-    private fun networkAvailable(): Boolean = connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
+    // activeNetwork 与 getNetworkCapabilities 都是 API 23 才有的；21/22 退回按 NetworkInfo 判断
+    // （旧路径一直存在，只是被标了 deprecated）。
+    private fun networkAvailable(): Boolean =
+        if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.M)
+            connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
+        else
+            legacyNetworkAvailable()
+    /** 21/22 的连通性判断：只问当前活动网络是否已经连上。 */
+    @Suppress("DEPRECATION")
+    private fun legacyNetworkAvailable(): Boolean = connectivity.activeNetworkInfo?.isConnected==true
     private fun currentPosition(): Long = pendingSeek ?: player?.currentPosition?.takeIf { playbackReady } ?: startPosition
     private fun cancelRecovery() { main.removeCallbacks(retryRunnable); retryPending=false; autoRecovery=false }
     /**
